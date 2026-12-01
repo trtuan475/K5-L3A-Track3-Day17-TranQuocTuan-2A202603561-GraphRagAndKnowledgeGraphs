@@ -84,8 +84,55 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    prev_actions = (
+        "\n".join(f"- {h['action']}({h['arg']})" for h in history)
+        if history
+        else "(none)"
+    )
+    # Liệt kê các trang đang có trong evidence (slug dùng được làm arg) và số trang mỗi trang link tới,
+    # để judge biết khi nào follow_links / open_page có ích thay vì chỉ search lại.
+    pages = _pages()
+    in_evidence = list(dict.fromkeys(item["slug"] for item in evidence.values()))
+    page_lines = "\n".join(
+        f"- {s}: {pages[s]['title']} (links to {len(pages[s]['links'])} pages)"
+        for s in in_evidence if s in pages
+    ) or "(none)"
+    user_prompt = (
+        f"Question: {question}\n\n"
+        f"Previous actions (never repeat one):\n{prev_actions}\n\n"
+        f"Pages in evidence (valid args for open_page / follow_links):\n{page_lines}\n\n"
+        "Before answering, check: does every part of the question (each feature, component or claim) "
+        "have its OWN supporting page in the evidence? If a page in evidence mentions a related feature "
+        "whose page is missing, use follow_links on that page to find it rather than repeating a search. "
+        "If a snippet is cut off, use open_page. If a second search returned the same pages, switch tool.\n\n"
+        f"Evidence collected so far:\n{_context(evidence)}"
+    )
+
+    raw = llm.chat(user_prompt, system=JUDGE_SYSTEM, tier="fast")
+
+    # parse_json bỏ code fence, lấy khối JSON đầu tiên và trả default khi lỗi -> không bao giờ ném lỗi
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):  # model có thể trả mảng JSON
+        data = {}
+
+    suff = data.get("sufficient", False)
+    sufficient = suff.strip().lower() == "true" if isinstance(suff, str) else bool(suff)
+    action = str(data.get("action", "")).strip()
+    arg = str(data.get("arg", "") or "").strip()
+
+    if sufficient or action not in TOOLS:
+        # Đủ bằng chứng -> luôn trả lời; action lạ/thiếu -> dừng an toàn thay vì làm sập loop
+        action = "answer"
+    elif not arg:
+        # Tool cần tham số; thiếu arg thì không có gì để chạy -> dừng an toàn
+        action = "answer"
+
+    return {
+        "sufficient": sufficient,
+        "missing": str(data.get("missing", "") or ""),
+        "action": action,
+        "arg": arg if action != "answer" else "",
+    }
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,8 +145,49 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence: dict[str, dict] = {item["id"]: item for item in tool_search(question)}
+    trace: list[dict] = []
+
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        repeated = any((t["action"], t["arg"]) == (verdict["action"], verdict["arg"]) for t in trace)
+        verdict["added"] = []
+        trace.append(verdict)
+
+        # (1) đủ bằng chứng
+        if verdict["sufficient"] or verdict["action"] == "answer":
+            break
+        # (2) kẹt: judge lặp lại đúng một hành động cũ
+        if repeated:
+            break
+
+        tool_fn = TOOLS.get(verdict["action"])
+        if not tool_fn:
+            break
+
+        for item in tool_fn(verdict["arg"]):
+            if item["id"] not in evidence:
+                evidence[item["id"]] = item
+                verdict["added"].append(item["id"])
+
+        # (2) kẹt: hành động không thêm bằng chứng mới
+        if not verdict["added"]:
+            break
+    # (3) hết max_steps: thoát vòng lặp, vẫn generate với sufficient của verdict cuối
+
+    context = _context(evidence)
+    final_answer = generate(question, context)
+    pages = list(dict.fromkeys(item["slug"] for item in evidence.values()))
+    sufficient = trace[-1]["sufficient"] if trace else False
+
+    return {
+        "answer": final_answer,
+        "pages": pages,
+        "steps": len(trace),
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": llm.approx_tokens(context),
+    }
 
 
 if __name__ == "__main__":

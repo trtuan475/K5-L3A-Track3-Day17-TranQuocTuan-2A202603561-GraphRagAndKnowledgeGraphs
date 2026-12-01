@@ -43,8 +43,11 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    gold_set = set(gold)
+    retrieved = set(pages)
+    return len(gold_set & retrieved) / len(gold_set)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +67,36 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q.get("type") == "unanswerable" and ABSTAIN in (answer or "").lower():
+        return {"score": 1.0, "reason": "Correctly abstained on unanswerable question."}
+
+    # Đáp án tham chiếu nằm ở khoá "expected" của questions.json (list các ý); test truyền một chuỗi
+    exp = q.get("expected", "")
+    reference = "\n".join(f"- {e}" for e in exp) if isinstance(exp, list) else str(exp)
+    user_prompt = (
+        f"Question: {q['question']}\n\n"
+        f"Reference answer:\n{reference}\n\n"
+        f"Candidate answer:\n{answer}"
+    )
+
+    raw = llm.chat(user_prompt, system=JUDGE_SYSTEM, tier="strong")
+
+    # parse_json bỏ code fence, trả default khi lỗi: run_one không bắt lỗi của judge, nên judge không được ném
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+
+    try:
+        raw_score = float(data.get("score", 0.0))
+    except (TypeError, ValueError):
+        raw_score = 0.0
+
+    # Đưa về giá trị hợp lệ gần nhất trong {0.0, 0.5, 1.0}
+    allowed = (0.0, 0.5, 1.0)
+    score = min(allowed, key=lambda v: abs(v - raw_score))
+    reason = str(data.get("reason", "")).strip() or "No reason provided."
+
+    return {"score": score, "reason": reason}
 
 
 # --------------------------------------------------------------------------- run

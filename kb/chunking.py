@@ -45,8 +45,139 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    title = (page.get("title") or "").strip()
+    content = page["markdown"]
+    lines = content.splitlines()
+
+    chunks: list[dict] = []
+    heading_stack: list[tuple[int, str]] = []  # (level, heading_text)
+    current_lines: list[str] = []
+    in_fence = False
+    fence_marker = ""
+
+    # Heading: 1–6 dấu '#' ở đầu dòng; bỏ các dấu '#' đóng ở cuối ("## Foo ##" -> "Foo")
+    heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+    # Dòng mở/đóng code fence: ``` hoặc ~~~ (≥3 ký tự), cho phép thụt đầu dòng
+    fence_re = re.compile(r"^\s*(`{3,}|~{3,})")
+
+    def _split_paragraphs_fence_aware(body: str) -> list[str]:
+        """Tách body thành các đoạn tại dòng trống, nhưng giữ nguyên vẹn các khối code fence."""
+        paragraphs: list[str] = []
+        para_lines: list[str] = []
+        local_in_fence = False
+        local_marker = ""
+
+        for line in body.splitlines():
+            f_match = fence_re.match(line)
+            if f_match:
+                marker = f_match.group(1)
+                if not local_in_fence:
+                    local_in_fence = True
+                    local_marker = marker[0]
+                elif marker[0] == local_marker:
+                    local_in_fence = False
+                    local_marker = ""
+                para_lines.append(line)
+                continue
+
+            # Chỉ coi dòng trống là ranh giới đoạn khi đang ở ngoài code fence
+            if not local_in_fence and not line.strip():
+                if para_lines:
+                    paragraphs.append("\n".join(para_lines))
+                    para_lines = []
+            else:
+                para_lines.append(line)
+
+        if para_lines:
+            paragraphs.append("\n".join(para_lines))
+
+        return paragraphs
+
+
+    def _split_body(body: str, limit: int) -> list[str]:
+        if len(body) <= limit:
+            return [body]
+
+        paragraphs = _split_paragraphs_fence_aware(body)
+        pieces: list[str] = []
+        buf: list[str] = []
+        buf_len = 0
+
+        for para in paragraphs:
+            para = para.strip()
+            if not para:
+                continue
+            added_len = len(para) if not buf else len(para) + 2  # +2 for "\n\n"
+            if buf and buf_len + added_len > limit:
+                pieces.append("\n\n".join(buf))
+                buf = [para]
+                buf_len = len(para)
+            else:
+                buf.append(para)
+                buf_len += added_len
+
+        if buf:
+            pieces.append("\n\n".join(buf))
+        return pieces
+
+    def _flush() -> None:
+        nonlocal current_lines
+        body = "\n".join(current_lines).strip()
+        current_lines = []
+        if not body:
+            return
+
+        path_parts = [title] if title else []
+        path_parts.extend(h_text for _, h_text in heading_stack)
+        breadcrumb = " > ".join(path_parts)
+
+        # Reserve space for breadcrumb + "\n\n" if breadcrumb exists
+        prefix = f"{breadcrumb}\n\n" if breadcrumb else ""
+        body_limit = max(200, max_chars - len(prefix))
+
+        for piece in _split_body(body, body_limit):
+            text = f"{prefix}{piece}" if prefix else piece
+            chunks.append(_chunk(page, len(chunks), breadcrumb, text))
+
+    for line in lines:
+        # Track code fences (``` or ~~~)
+        fence_match = fence_re.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker[0]
+            elif marker[0] == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            current_lines.append(line)
+            continue
+
+        if not in_fence:
+            h_match = heading_re.match(line)
+            if h_match:
+                level = len(h_match.group(1))
+                h_text = h_match.group(2).strip()
+
+                # Flush previous section before updating heading path
+                _flush()
+
+                if level == 1:
+                    # H1 represents page title; use it if title wasn't set and reset sub-headings
+                    if not title:
+                        title = h_text
+                    heading_stack.clear()
+                else:
+                    # Pop headings at the same or deeper level (e.g., H3 -> H2 pops H3)
+                    while heading_stack and heading_stack[-1][0] >= level:
+                        heading_stack.pop()
+                    heading_stack.append((level, h_text))
+                continue
+
+        current_lines.append(line)
+
+    _flush()
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
